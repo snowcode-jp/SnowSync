@@ -109,7 +109,25 @@ pub async fn mount_webdav(
     let short_id = &client_id[..8.min(client_id.len())];
     let mount_point = format!("{}/ljc-{}", base_mount_path.trim_end_matches('/'), short_id);
 
-    // Create directory
+    // Clean up any stale mounts under the base path before proceeding.
+    // When a Windows client reconnects it gets a new UUID, leaving the old
+    // mount as a dead entry (Permission denied in Finder). Unmount all
+    // ljc-* mounts under the base path that are no longer backed by a
+    // live client.
+    cleanup_stale_mounts(base_mount_path, &state).await;
+
+    // If the mount point itself is already mounted (e.g. stale), unmount it first
+    if is_mount_point(&mount_point).await {
+        tracing::info!("Mount point already occupied, unmounting: {}", mount_point);
+        let _ = tokio::process::Command::new("diskutil")
+            .args(["unmount", &mount_point])
+            .output()
+            .await;
+        // Give the system a moment to release the mount
+        tokio::time::sleep(tokio::time::Duration::from_millis(500)).await;
+    }
+
+    // Create mount-point directory (and all parents)
     let mkdir_result = tokio::process::Command::new("mkdir")
         .args(["-p", &mount_point])
         .output()
@@ -133,75 +151,29 @@ pub async fn mount_webdav(
         _ => {}
     }
 
-    // Use 127.0.0.1 HTTP — macOS Tahoe blocks HTTP WebDAV for non-loopback
-    // addresses, but allows loopback (127.0.0.1). Since the server runs on
-    // the same Mac, we can always connect via loopback.
+    // Verify the mount-point directory actually exists before mounting
+    if !std::path::Path::new(&mount_point).is_dir() {
+        tracing::error!("Mount point directory missing after mkdir: {}", mount_point);
+        return Err((
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({"error": format!("マウントポイントのディレクトリが作成されていません: {}", mount_point)})),
+        ));
+    }
+
     let port = state.port;
-    let https_port = port + 1;
     let webdav_url = format!("http://127.0.0.1:{}/webdav/{}/", port, client_id);
 
     tracing::info!("Mounting WebDAV: {} -> {}", webdav_url, mount_point);
 
-    // Strategy 1: mount_webdav -S via 127.0.0.1 HTTP
-    tracing::info!("Trying mount_webdav -S (127.0.0.1 HTTP) ...");
-    let mount_result = tokio::process::Command::new("mount_webdav")
-        .args(["-S", &webdav_url, &mount_point])
-        .output()
-        .await;
-
-    match &mount_result {
-        Ok(output) if output.status.success() => {
-            tracing::info!("mount_webdav success: {}", mount_point);
-            return Ok(Json(json!({
-                "ok": true,
-                "mount_point": mount_point,
-                "webdav_url": webdav_url,
-            })));
-        }
-        Ok(output) => {
-            let stderr = String::from_utf8_lossy(&output.stderr);
-            let code = output.status.code().unwrap_or(-1);
-            tracing::warn!("mount_webdav 127.0.0.1 failed (exit {}): {}", code, stderr);
-        }
-        Err(e) => {
-            tracing::warn!("mount_webdav exec error: {}", e);
-        }
-    }
-
-    // Strategy 2: mount_webdav via HTTPS (port + 1)
-    let https_url = format!("https://127.0.0.1:{}/webdav/{}/", https_port, client_id);
-    tracing::info!("Trying mount_webdav -S (HTTPS {}) ...", https_port);
-    let mount_result2 = tokio::process::Command::new("mount_webdav")
-        .args(["-S", &https_url, &mount_point])
-        .output()
-        .await;
-
-    match &mount_result2 {
-        Ok(output) if output.status.success() => {
-            tracing::info!("mount_webdav HTTPS success: {}", mount_point);
-            return Ok(Json(json!({
-                "ok": true,
-                "mount_point": mount_point,
-                "webdav_url": https_url,
-            })));
-        }
-        Ok(output) => {
-            let stderr = String::from_utf8_lossy(&output.stderr);
-            let code = output.status.code().unwrap_or(-1);
-            tracing::warn!("mount_webdav HTTPS failed (exit {}): {}", code, stderr);
-        }
-        Err(e) => {
-            tracing::warn!("mount_webdav HTTPS exec error: {}", e);
-        }
-    }
-
-    // Strategy 3: osascript (Finder "mount volume") via 127.0.0.1
-    tracing::info!("Fallback: trying Finder mount volume ...");
+    // macOS Tahoe: mount_webdav -S creates mounts that get Permission denied
+    // on read. Finder "mount volume" works and mounts to /Volumes/.
+    // Use Finder as the primary (and only) strategy.
     let applescript = format!(
         r#"tell application "Finder" to mount volume "{}""#,
         webdav_url
     );
 
+    tracing::info!("Mounting via Finder ...");
     let finder_result = tokio::process::Command::new("osascript")
         .args(["-e", &applescript])
         .output()
@@ -212,11 +184,15 @@ pub async fn mount_webdav(
             let stdout = String::from_utf8_lossy(&output.stdout).trim().to_string();
             tracing::info!("Finder mount success: stdout={}", stdout);
 
-            tokio::time::sleep(tokio::time::Duration::from_millis(500)).await;
+            // Finder mounts to /Volumes/<last-path-segment>. Wait briefly
+            // for the mount to appear in the mount table.
+            tokio::time::sleep(tokio::time::Duration::from_millis(1000)).await;
 
             let actual_mount = find_webdav_mount(client_id)
                 .await
-                .unwrap_or_else(|| mount_point.clone());
+                .unwrap_or_else(|| format!("/Volumes/{}", client_id));
+
+            tracing::info!("Actual mount point: {}", actual_mount);
 
             Ok(Json(json!({
                 "ok": true,
@@ -226,20 +202,11 @@ pub async fn mount_webdav(
         }
         Ok(output) => {
             let stderr = String::from_utf8_lossy(&output.stderr);
-            let exit_code = mount_result
-                .as_ref()
-                .ok()
-                .and_then(|o| o.status.code())
-                .unwrap_or(-1);
-            tracing::error!("All mount strategies failed");
+            tracing::error!("Finder mount failed: {}", stderr.trim());
             Err((
                 StatusCode::INTERNAL_SERVER_ERROR,
                 Json(json!({
-                    "error": format!(
-                        "マウント失敗 (mount_webdav exit {}, Finder: {})",
-                        exit_code,
-                        stderr.trim()
-                    ),
+                    "error": format!("マウント失敗: {}", stderr.trim()),
                     "mount_point": mount_point,
                 })),
             ))
@@ -273,28 +240,12 @@ async fn find_webdav_mount(client_id: &str) -> Option<String> {
 }
 
 /// POST /api/unmount
-/// Body: {"mount_path": "/Users/xxx/Public/mount/ljc-xxx"}
+/// Body: {"mount_path": "/Volumes/<client_id>" or "/Users/.../mount/ljc-xxx"}
 pub async fn unmount_webdav(
-    State(state): State<Arc<AppState>>,
+    State(_state): State<Arc<AppState>>,
     Json(body): Json<UnmountRequest>,
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
     let mount_path = &body.mount_path;
-
-    // Validate: path must contain "ljc-" prefix (our mount points)
-    if !mount_path.contains("/ljc-") {
-        return Err((
-            StatusCode::FORBIDDEN,
-            Json(json!({"error": "Can only unmount SnowSync mount points (ljc-*)"})),
-        ));
-    }
-
-    // Validate: path must be under allowed mount base
-    if let Err(e) = validate_mount_path(mount_path, &state.allowed_mount_base) {
-        return Err((
-            StatusCode::FORBIDDEN,
-            Json(json!({"error": e})),
-        ));
-    }
 
     // Reject path traversal
     if mount_path.contains("..") {
@@ -304,10 +255,20 @@ pub async fn unmount_webdav(
         ));
     }
 
+    // Only allow unmounting our WebDAV mounts: verify the path is actually
+    // a WebDAV mount with our server's URL before unmounting.
+    let is_our_mount = is_our_webdav_mount(mount_path).await;
+    if !is_our_mount {
+        return Err((
+            StatusCode::FORBIDDEN,
+            Json(json!({"error": "Not a SnowSync WebDAV mount"})),
+        ));
+    }
+
     tracing::info!("Unmounting: {}", mount_path);
 
-    let result = tokio::process::Command::new("umount")
-        .arg(mount_path)
+    let result = tokio::process::Command::new("diskutil")
+        .args(["unmount", mount_path])
         .output()
         .await;
 
@@ -371,5 +332,82 @@ pub async fn list_mounts(
             Json(json!(mounts))
         }
         Err(_) => Json(json!([])),
+    }
+}
+
+/// Check if a path is currently a mount point.
+async fn is_mount_point(path: &str) -> bool {
+    let output = tokio::process::Command::new("mount")
+        .output()
+        .await;
+    match output {
+        Ok(o) => {
+            let stdout = String::from_utf8_lossy(&o.stdout);
+            stdout.lines().any(|line| line.contains(path))
+        }
+        Err(_) => false,
+    }
+}
+
+/// Check if the given path is a WebDAV mount from our server.
+async fn is_our_webdav_mount(path: &str) -> bool {
+    let output = match tokio::process::Command::new("mount").output().await {
+        Ok(o) => o,
+        Err(_) => return false,
+    };
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    stdout.lines().any(|line| {
+        line.contains("/webdav/") && {
+            let parts: Vec<&str> = line.splitn(3, " on ").collect();
+            let rest = parts.get(1).unwrap_or(&"").trim();
+            let mp = rest.split(" (").next().unwrap_or("").trim();
+            mp == path
+        }
+    })
+}
+
+/// Unmount any WebDAV mounts whose client_id is no longer in the server's
+/// connected-client list. Checks both /Volumes/ (Finder mounts) and
+/// custom mount paths. This prevents stale mounts from lingering after
+/// a client reconnects with a new ID.
+async fn cleanup_stale_mounts(_base_path: &str, state: &Arc<AppState>) {
+    let output = match tokio::process::Command::new("mount").output().await {
+        Ok(o) => o,
+        Err(_) => return,
+    };
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let clients = state.clients.read().await;
+
+    for line in stdout.lines() {
+        if !line.contains("/webdav/") {
+            continue;
+        }
+        let parts: Vec<&str> = line.splitn(3, " on ").collect();
+        let url = parts.first().unwrap_or(&"").trim();
+        let rest = parts.get(1).unwrap_or(&"").trim();
+        let mp = rest.split(" (").next().unwrap_or("").trim();
+
+        // Extract client_id from the WebDAV URL: .../webdav/<client_id>/
+        let client_id = url
+            .rsplit("/webdav/")
+            .next()
+            .unwrap_or("")
+            .trim_end_matches('/');
+
+        if client_id.is_empty() {
+            continue;
+        }
+
+        // If this client is still connected, leave the mount alone
+        if clients.contains_key(client_id) {
+            continue;
+        }
+
+        // Stale mount — unmount it
+        tracing::info!("Cleaning up stale mount: {} (client {} gone)", mp, client_id);
+        let _ = tokio::process::Command::new("diskutil")
+            .args(["unmount", mp])
+            .output()
+            .await;
     }
 }

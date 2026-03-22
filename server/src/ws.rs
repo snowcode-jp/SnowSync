@@ -11,6 +11,11 @@ use tokio::sync::mpsc;
 
 use crate::state::{AppState, ClientInfo, ConnectedClient};
 
+/// Interval between server-sent Ping frames (seconds).
+const PING_INTERVAL_SECS: u64 = 20;
+/// If no Pong (or any message) is received within this many seconds, consider the client dead.
+const PONG_TIMEOUT_SECS: u64 = 40;
+
 pub async fn handle_ws(socket: WebSocket, state: Arc<AppState>) {
     let (mut ws_tx, mut ws_rx) = socket.split();
     let (tx, mut rx) = mpsc::unbounded_channel::<Message>();
@@ -21,14 +26,26 @@ pub async fn handle_ws(socket: WebSocket, state: Arc<AppState>) {
         Some(Ok(Message::Text(text))) => {
             match serde_json::from_str::<serde_json::Value>(&text) {
                 Ok(v) => v,
-                Err(_) => {
-                    tracing::warn!("Invalid registration JSON");
+                Err(e) => {
+                    tracing::warn!("Invalid registration JSON: {}", e);
+                    let err = serde_json::json!({
+                        "type": "error",
+                        "code": "invalid_json",
+                        "message": "登録メッセージの形式が不正です。",
+                    });
+                    let _ = ws_tx.send(Message::Text(err.to_string().into())).await;
                     return;
                 }
             }
         }
-        _ => {
-            tracing::warn!("No registration message received");
+        other => {
+            tracing::warn!("No registration message received (got: {:?})", other.as_ref().map(|r| r.as_ref().map(|m| match m {
+                Message::Text(_) => "Text",
+                Message::Binary(_) => "Binary",
+                Message::Ping(_) => "Ping",
+                Message::Pong(_) => "Pong",
+                Message::Close(_) => "Close",
+            }).unwrap_or("Err")));
             return;
         }
     };
@@ -39,6 +56,12 @@ pub async fn handle_ws(socket: WebSocket, state: Arc<AppState>) {
         .unwrap_or("");
     if token != state.api_token {
         tracing::warn!("WebSocket registration rejected: invalid token");
+        let err = serde_json::json!({
+            "type": "error",
+            "code": "invalid_token",
+            "message": "認証トークンが無効です。HTMLファイルを再ダウンロードしてください。",
+        });
+        let _ = ws_tx.send(Message::Text(err.to_string().into())).await;
         return;
     }
 
@@ -81,35 +104,74 @@ pub async fn handle_ws(socket: WebSocket, state: Arc<AppState>) {
     }
     tracing::info!("Client connected: {} ({}) - folder: {}", name, client_id, folder_name);
 
-    // Spawn task to forward messages from channel to WebSocket
+    // Spawn task to forward messages from channel to WebSocket AND send periodic Pings
     let send_task = tokio::spawn(async move {
-        while let Some(msg) = rx.recv().await {
-            if ws_tx.send(msg).await.is_err() {
-                break;
+        let mut ping_interval =
+            tokio::time::interval(tokio::time::Duration::from_secs(PING_INTERVAL_SECS));
+        ping_interval.tick().await; // consume the immediate first tick
+
+        loop {
+            tokio::select! {
+                msg = rx.recv() => {
+                    match msg {
+                        Some(m) => {
+                            if ws_tx.send(m).await.is_err() {
+                                break;
+                            }
+                        }
+                        None => break,
+                    }
+                }
+                _ = ping_interval.tick() => {
+                    if ws_tx.send(Message::Ping(bytes::Bytes::from_static(b"keepalive"))).await.is_err() {
+                        break;
+                    }
+                }
             }
         }
     });
 
     // Read messages from WebSocket (responses from Windows client)
-    while let Some(msg) = ws_rx.next().await {
-        match msg {
-            Ok(Message::Text(text)) => {
-                if let Ok(value) = serde_json::from_str::<serde_json::Value>(&text) {
-                    // Route response to pending request
-                    if let Some(id) = value.get("id").and_then(|v| v.as_str()) {
-                        let mut pending = state.pending.write().await;
-                        if let Some(responder) = pending.remove(id) {
-                            let _ = responder.send(value);
+    // Use a timeout so we detect silent disconnects (no Pong within PONG_TIMEOUT_SECS).
+    let pong_timeout = tokio::time::Duration::from_secs(PONG_TIMEOUT_SECS);
+    loop {
+        match tokio::time::timeout(pong_timeout, ws_rx.next()).await {
+            Ok(Some(msg)) => match msg {
+                Ok(Message::Text(text)) => {
+                    if let Ok(value) = serde_json::from_str::<serde_json::Value>(&text) {
+                        // Route response to pending request
+                        if let Some(id) = value.get("id").and_then(|v| v.as_str()) {
+                            let mut pending = state.pending.write().await;
+                            if let Some(responder) = pending.remove(id) {
+                                let _ = responder.send(value);
+                            }
                         }
                     }
                 }
-            }
-            Ok(Message::Close(_)) => break,
-            Err(e) => {
-                tracing::warn!("WS error from {}: {}", client_id, e);
+                Ok(Message::Pong(_)) => {
+                    // Client is alive — reset timeout by continuing the loop
+                    tracing::debug!("Pong received from {}", client_id);
+                }
+                Ok(Message::Close(_)) => break,
+                Err(e) => {
+                    tracing::warn!("WS error from {}: {}", client_id, e);
+                    break;
+                }
+                _ => {}
+            },
+            Ok(None) => {
+                // Stream ended (client disconnected)
                 break;
             }
-            _ => {}
+            Err(_) => {
+                // Timeout — no message received within PONG_TIMEOUT_SECS
+                tracing::warn!(
+                    "Client {} timed out (no response for {}s), disconnecting",
+                    client_id,
+                    PONG_TIMEOUT_SECS
+                );
+                break;
+            }
         }
     }
 

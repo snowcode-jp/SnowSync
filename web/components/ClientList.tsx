@@ -18,6 +18,7 @@ import {
   faFolderPlus,
   faComputer,
   faUsers,
+  faDownload,
 } from "@fortawesome/free-solid-svg-icons";
 import { useToast } from "@/components/Toast";
 import { useAuth } from "@/components/AuthProvider";
@@ -33,6 +34,7 @@ export function ClientList() {
   const [ip, setIp] = useState("...");
   const [mountPath, setMountPath] = useState("~/Public/mount");
   const [mounting, setMounting] = useState<Record<string, boolean>>({});
+  const [syncing, setSyncing] = useState<Record<string, boolean>>({});
   const [mounts, setMounts] = useState<MountInfo[]>([]);
   const { showToast } = useToast();
   const { authHeaders } = useAuth();
@@ -114,6 +116,35 @@ export function ClientList() {
       showToast("error", "Failed to communicate with server");
     } finally {
       setMounting((prev) => ({ ...prev, [clientId]: false }));
+    }
+  };
+
+  const handleSync = async (clientId: string, folderName: string) => {
+    const dest = prompt("コピー先パス:", `~/Projects/${folderName}`);
+    if (!dest) return;
+    setSyncing((prev) => ({ ...prev, [clientId]: true }));
+    showToast("info", "同期開始...");
+    try {
+      const res = await fetch("/api/sync", {
+        method: "POST",
+        headers: { "Content-Type": "application/json", ...authHeaders() },
+        body: JSON.stringify({ client_id: clientId, dest }),
+      });
+      const data = await res.json();
+      if (res.ok && data.ok) {
+        const mb = (data.bytes / 1048576).toFixed(1);
+        const sec = (data.elapsed_ms / 1000).toFixed(1);
+        showToast(
+          "success",
+          `完了: ${data.files} files, ${data.dirs} dirs, ${mb} MB (${sec}s)`,
+        );
+      } else {
+        showToast("error", data.error || "Sync failed");
+      }
+    } catch {
+      showToast("error", "Failed to communicate with server");
+    } finally {
+      setSyncing((prev) => ({ ...prev, [clientId]: false }));
     }
   };
 
@@ -209,6 +240,18 @@ export function ClientList() {
                           <FontAwesomeIcon icon={faEye} />
                           Browse
                         </Link>
+                        <button
+                          onClick={() => handleSync(client.id, client.folder_name)}
+                          disabled={syncing[client.id]}
+                          className="btn btn-sm"
+                          style={{
+                            background: "linear-gradient(135deg, #42a5f5 0%, #1976d2 100%)",
+                            boxShadow: "0 4px 15px rgba(25, 118, 210, 0.3)",
+                          }}
+                        >
+                          <FontAwesomeIcon icon={faDownload} />
+                          {syncing[client.id] ? "Syncing..." : "Sync"}
+                        </button>
                         {!mounted ? (
                           <button
                             onClick={() => handleMount(client.id)}

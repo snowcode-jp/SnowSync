@@ -10,6 +10,7 @@ mod mount;
 mod relay;
 mod server;
 mod state;
+mod sync;
 mod tls;
 mod webdav_bridge;
 mod ws;

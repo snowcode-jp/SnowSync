@@ -52,15 +52,11 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     return { Authorization: `Bearer ${token}` };
   }, [token]);
 
-  if (!ready) return null;
-
-  if (!token) {
-    return <TokenInput onSubmit={setToken} />;
-  }
-
+  // Always render AuthContext.Provider to keep the DOM tree stable.
+  // Switching between null / TokenInput / children caused React removeChild errors.
   return (
     <AuthContext.Provider value={{ token, setToken, isAuthenticated: !!token, authHeaders }}>
-      {children}
+      {!ready ? null : !token ? <TokenInput onSubmit={setToken} /> : children}
     </AuthContext.Provider>
   );
 }

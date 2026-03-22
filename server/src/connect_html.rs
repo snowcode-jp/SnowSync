@@ -523,6 +523,10 @@ let ws = null;
 let dirHandle = null;
 let clientId = '';
 let folderName = '';
+let reconnectAttempts = 0;
+let reconnectTimer = null;
+let intentionalDisconnect = false;
+const MAX_RECONNECT_DELAY = 30000; // 30 seconds max
 
 function log(msg) {{
   const box = document.getElementById('log-box');
@@ -709,8 +713,15 @@ function connectWS(serverIp) {{
   ws.onmessage = async (event) => {{
     try {{
       const msg = JSON.parse(event.data);
+      if (msg.type === 'error') {{
+        log('エラー: ' + msg.message);
+        showError(msg.message || '接続エラーが発生しました');
+        intentionalDisconnect = true; // prevent auto-reconnect on auth errors
+        return;
+      }}
       if (msg.type === 'registered') {{
         clientId = msg.clientId;
+        reconnectAttempts = 0;
         document.getElementById('client-id').textContent = clientId;
         const pcNameVal = document.getElementById('pc-name').value.trim()
           || (navigator.userAgent.includes('Windows') ? 'Windows PC' : 'Client PC');
@@ -735,23 +746,55 @@ function connectWS(serverIp) {{
     }} catch {{ log('メッセージの解析に失敗'); }}
   }};
   ws.onclose = () => {{
-    log('切断されました');
-    setStatus('disconnected');
-    clientId = '';
     ws = null;
+    const hadClientId = !!clientId;
+    clientId = '';
+    if (intentionalDisconnect) {{
+      log('切断されました');
+      setStatus('disconnected');
+      return;
+    }}
+    if (dirHandle && hadClientId) {{
+      // Unexpected disconnect — auto-reconnect with preserved dirHandle
+      log('接続が切れました。自動再接続中...');
+      setStatus('connecting');
+      scheduleReconnect(serverIp);
+    }} else {{
+      log('切断されました');
+      setStatus('disconnected');
+    }}
   }};
   ws.onerror = () => {{
     log('WebSocketエラー');
-    showError('接続に失敗しました。Rustサーバー(ポート{port})が起動しているか確認してください。IP: ' + serverIp);
+    if (!dirHandle) {{
+      showError('接続に失敗しました。Rustサーバー(ポート{port})が起動しているか確認してください。IP: ' + serverIp);
+    }}
   }};
 }}
 
 function handleDisconnect() {{
+  intentionalDisconnect = true;
+  if (reconnectTimer) {{ clearTimeout(reconnectTimer); reconnectTimer = null; }}
   if (ws) ws.close();
   dirHandle = null;
   setStatus('disconnected');
   folderName = '';
   clientId = '';
+  reconnectAttempts = 0;
+  intentionalDisconnect = false;
+}}
+
+function scheduleReconnect(serverIp) {{
+  if (reconnectTimer) return;
+  // Exponential backoff: 1s, 2s, 4s, 8s, ... up to MAX_RECONNECT_DELAY
+  const delay = Math.min(1000 * Math.pow(2, reconnectAttempts), MAX_RECONNECT_DELAY);
+  reconnectAttempts++;
+  log('再接続を ' + (delay / 1000) + ' 秒後に試みます... (試行 ' + reconnectAttempts + ')');
+  reconnectTimer = setTimeout(() => {{
+    reconnectTimer = null;
+    if (!dirHandle || intentionalDisconnect) return;
+    connectWS(serverIp);
+  }}, delay);
 }}
 </script>
 </body>

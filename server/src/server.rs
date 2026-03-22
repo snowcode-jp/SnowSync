@@ -8,6 +8,7 @@ use crate::connect_html;
 use crate::mount;
 use crate::relay;
 use crate::state::AppState;
+use crate::sync;
 use crate::webdav_bridge;
 use crate::ws;
 use axum::extract::ws::WebSocketUpgrade;
@@ -72,6 +73,7 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/api/mount", post(mount::mount_webdav))
         .route("/api/unmount", post(mount::unmount_webdav))
         .route("/api/mounts", get(mount::list_mounts))
+        .route("/api/sync", post(sync::sync_files))
         .layer(middleware::from_fn_with_state(state.clone(), auth_middleware));
 
     let api_routes = Router::new()

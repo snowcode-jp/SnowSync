@@ -12,6 +12,7 @@ import { Providers } from "@/components/Providers";
 import "@fortawesome/fontawesome-svg-core/styles.css";
 import { config } from "@fortawesome/fontawesome-svg-core";
 config.autoAddCss = false;
+config.observeMutations = false;
 
 export const metadata: Metadata = {
   title: "SnowSync",
